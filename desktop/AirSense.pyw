@@ -15,7 +15,7 @@ Developer : Nikolaos K. Paridis (aka nikkpap) — ALU DEV TEAM
 APP_NAME = "AirSense"
 OLD_APP_NAMES = ("ALU HygroLink", "ALU AirSense")   # παλιά ονόματα (μεταφορά δεδομένων/ρυθμίσεων)
 OLD_APP_NAME = OLD_APP_NAMES[0]
-APP_VERSION = "1.7.8"
+APP_VERSION = "1.8.0"
 AUTHOR = "Nikolaos K. Paridis (aka nikkpap)"
 TEAM = "ALU DEV TEAM"
 
@@ -557,8 +557,24 @@ def local_ipv4s():
     return sorted(i for i in ips if not i.startswith("127.") and not i.startswith("169.254."))
 
 
+VIRTUAL_NET = ipaddress.ip_network("172.16.0.0/12")   # Hyper-V / WSL / Docker virtual adapters
+
+
+def default_ipv4():
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_.connect(("8.8.8.8", 80))
+        ip = s_.getsockname()[0]
+        s_.close()
+        return ip
+    except Exception:
+        return ""
+
+
 def lan_ipv4s():
-    return [i for i in local_ipv4s() if ipaddress.ip_address(i) not in TS_NET]
+    main = default_ipv4()
+    return [i for i in local_ipv4s() if ipaddress.ip_address(i) not in TS_NET
+            and (i == main or ipaddress.ip_address(i) not in VIRTUAL_NET)]
 
 
 def build_networks(extra_text=""):
@@ -1160,6 +1176,25 @@ class Store:
             c.execute("INSERT INTO readings(ts,device_id,name,ip,temperature,humidity,dew_point,abs_humidity,raw_t,raw_h)"
                       " VALUES(?,?,?,?,?,?,?,?,?,?)",
                       (int(ts), did, name, ip, r["t"], r["h"], r["dp"], r["ah"], r.get("raw_t", r["t"]), r.get("raw_h", r["h"])))
+
+    def insert_many(self, did, name, ip, rows):
+        """rows: [(ts, t, h, dp, ah), ...] (from the board)"""
+        if not rows:
+            return
+        with self.lock, self._c() as c:
+            c.executemany("INSERT INTO readings(ts,device_id,name,ip,temperature,humidity,dew_point,abs_humidity,raw_t,raw_h)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                          [(int(r[0]), did, name, ip, r[1], r[2], r[3], r[4], r[1], r[2]) for r in rows])
+
+    def rows_since(self, did, since, limit=5000):
+        with self._c() as c:
+            return c.execute("SELECT ts,temperature,humidity,dew_point,abs_humidity FROM readings "
+                             "WHERE device_id=? AND ts>? ORDER BY ts LIMIT ?", (did, int(since), int(limit))).fetchall()
+
+    def last_ts(self, did):
+        with self._c() as c:
+            r = c.execute("SELECT MAX(ts) FROM readings WHERE device_id=?", (did,)).fetchone()
+            return r[0] or 0
 
     def history(self, did, t0, t1, max_points=900):
         bucket = max(1, int((t1 - t0) / max_points))
@@ -2431,6 +2466,138 @@ class Engine:
         self.scan_stop.set()
         self.stop_server()
 
+    # ═════════ 🛰 Αισθητήρες από την πλακέτα (Luckfox / Pi) — μέσω Tailscale από παντού ═════════
+    def board_cfg(self):
+        b = self.cfg.setdefault("board", {})
+        b.setdefault("enabled", False)
+        b.setdefault("url", "")
+        b.setdefault("pin", "")
+        b.setdefault("last", {})
+        return b
+
+    def _board_get(self, path, timeout=20):
+        b = self.board_cfg()
+        base = b["url"].strip().rstrip("/")
+        if not base.startswith("http"):
+            base = "http://" + base
+        if base.count(":") < 2:
+            base += ":8765"
+        req = urllib.request.Request(base + path, headers={"X-PIN": dec_secret(b.get("pin", "")),
+                                                            "User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as ex:
+            if ex.code == 401:
+                raise RuntimeError("λάθος PIN της πλακέτας")
+            if ex.code == 404:
+                raise FileNotFoundError(path)
+            raise RuntimeError(f"HTTP {ex.code}")
+        except urllib.error.URLError as ex:
+            raise RuntimeError(f"δεν απαντά ({getattr(ex, 'reason', ex)}) — ανοιχτό το Tailscale;")
+
+    def board_test(self, url, pin):
+        """Δοκιμή χωρίς αποθήκευση → (ok, μήνυμα)."""
+        b = self.board_cfg()
+        old = (b["url"], b["pin"])
+        b["url"], b["pin"] = url, enc_secret(pin)
+        try:
+            st = self._board_get("/api/status", 12)
+            n = len(st.get("devices", []))
+            return True, f"✔ Η πλακέτα απαντά (AirSense v{st.get('version', '?')}) · {n} αισθητήρ{'ας' if n == 1 else 'ες'}"
+        except Exception as ex:
+            return False, f"✖ {ex}"
+        finally:
+            b["url"], b["pin"] = old
+
+    def board_set(self, enabled, url="", pin=None):
+        with self.lock:
+            b = self.board_cfg()
+            b["enabled"] = bool(enabled)
+            if url:
+                b["url"] = url.strip()
+            if pin is not None:
+                b["pin"] = enc_secret(pin)
+            if not enabled:                             # back to local: the PC reads the sensors itself again
+                for d in self.cfg["devices"]:
+                    if d.get("via") == "board":
+                        d.pop("via", None)
+            self.save_cfg()
+        self._board_last = 0
+        self.wake_ev.set()
+
+    def board_sync(self, force=False):
+        b = self.board_cfg()
+        if not b.get("enabled") or not b.get("url"):
+            self.board_state = {}
+            return
+        now = time.time()
+        if not force and now - getattr(self, "_board_last", 0) < 55:
+            return
+        self._board_last = now
+        try:
+            st = self._board_get("/api/status")
+        except Exception as ex:
+            self.board_state = {"ok": False, "msg": str(ex), "ts": now}
+            with self.lock:                             # board unreachable → its sensors show as unknown, not "offline"
+                for d in self.cfg["devices"]:
+                    if d.get("via") == "board":
+                        self.live.setdefault(d["id"], {})["online"] = None
+            return
+        new_rows, names = 0, []
+        for bd in st.get("devices", []):
+            did = str(bd.get("id") or "")
+            if not did:
+                continue
+            with self.lock:
+                d = self.device(did)
+                if d is None:
+                    d = {"id": did, "name": bd.get("name") or did, "ip": bd.get("ip", ""), "type": bd.get("type", ""),
+                         "enabled": True, "via": "board"}
+                    self.cfg["devices"].append(d)
+                    self.log(f"🛰 Νέος αισθητήρας από την πλακέτα: {d['name']}")
+                d.update(via="board", ip=bd.get("ip", d.get("ip", "")), type=bd.get("type", d.get("type", "")))
+                if bd.get("name"):
+                    d["name"] = bd["name"]
+                lv = self.live.setdefault(did, {"fails": 0})
+                lv.update(online=bd.get("online"), error=bd.get("error", ""), ts=bd.get("ts"), t=bd.get("t"),
+                          h=bd.get("h"), dp=bd.get("dp"), ah=bd.get("ah"))
+            names.append(d["name"])
+            since = max(float(b["last"].get(did, 0)), self.store.last_ts(did), now - 30 * 86400)
+            try:
+                for _ in range(20):                    # up to 100 000 readings per round
+                    r = self._board_get(f"/api/rows?id={urllib.parse.quote(did)}&since={int(since)}&limit=5000", 40)
+                    rows = [x for x in r.get("rows", []) if x and x[1] is not None]
+                    self.store.insert_many(did, d["name"], d.get("ip", ""), rows)
+                    new_rows += len(rows)
+                    if rows:
+                        since = rows[-1][0]
+                    if not r.get("more"):
+                        break
+            except FileNotFoundError:                  # older board (< v1.8.0): aggregated history instead
+                hrs = max(1, (now - since) / 3600)
+                h = self._board_get(f"/api/history?id={urllib.parse.quote(did)}&hours={hrs:.1f}", 40)
+                rows = [(pt[0], pt[1], pt[2], pt[3], None) for pt in h.get("points", []) if pt and pt[0] > since and pt[1] is not None]
+                self.store.insert_many(did, d["name"], d.get("ip", ""), rows)
+                new_rows += len(rows)
+                if rows:
+                    since = rows[-1][0]
+            b["last"][did] = since
+            if lv.get("t") is None:
+                with self.store._c() as c:
+                    last = c.execute("SELECT ts,temperature,humidity,dew_point,abs_humidity FROM readings WHERE device_id=? "
+                                     "ORDER BY ts DESC LIMIT 1", (did,)).fetchone()
+                if last:
+                    with self.lock:
+                        lv.update(ts=last[0], t=last[1], h=last[2], dp=last[3], ah=last[4])
+        with self.lock:
+            self.save_cfg()
+        self.board_state = {"ok": True, "ts": now, "version": st.get("version", ""), "n": len(names),
+                            "msg": f"✔ {len(names)} αισθητήρ{'ας' if len(names) == 1 else 'ες'} από την πλακέτα"
+                                   + (f" · {new_rows} νέες μετρήσεις" if new_rows else "")}
+        if new_rows > 50:
+            self.log(f"🛰 Συγχρονισμός πλακέτας: {new_rows} μετρήσεις")
+
     def poll_now(self):
         self.wake_ev.set()
 
@@ -2449,6 +2616,10 @@ class Engine:
                 self._guide_watch()
             except Exception as e:
                 self.log(f"Οδηγός κινητού PDF: {e}", "warn")
+            try:
+                self.board_sync()
+            except Exception as e:
+                self.log(f"🛰 Πλακέτα: {e}", "warn")
             secs = max(2, int(self.cfg.get("poll_seconds", 60)))
             self.wake_ev.wait(secs)
             self.wake_ev.clear()
@@ -2525,7 +2696,9 @@ class Engine:
             return False, None, str(e)
 
     def poll_once(self):
-        devs = [d for d in self.devices() if d.get("enabled", True)]
+        devs = [d for d in self.devices() if d.get("enabled", True) and d.get("via") != "board"]
+        if not devs and any(d.get("via") == "board" for d in self.devices()):
+            return                                     # all sensors come from the board (🛰) — nothing to read here
         if not devs:
             # no sensor yet (e.g. it was not on the WiFi at the first start) → keep looking every 5 minutes
             now = time.time()
@@ -3590,6 +3763,12 @@ def make_handler(engine):
                                 walk(x)
                     walk(http_json(d["ip"], "/api/wifi/scan", 20))
                     return self._send(200, {"ssids": list(dict.fromkeys(found))})
+                if p == "/api/rows":                                 # PC ← board sync (raw readings)
+                    did = qs.get("id", [""])[0]
+                    since = float(qs.get("since", ["0"])[0] or 0)
+                    lim = max(1, min(20000, int(qs.get("limit", ["5000"])[0] or 5000)))
+                    rows = engine.store.rows_since(did, since, lim)
+                    return self._send(200, {"id": did, "rows": [list(r) for r in rows], "more": len(rows) >= lim})
                 if p == "/api/history":
                     did = qs.get("id", [""])[0]
                     hours = min(24 * 366, max(0.1, float(qs.get("hours", ["24"])[0])))
@@ -3831,7 +4010,7 @@ if not HEADLESS:
     import pyqtgraph as pg
     import qrcode
     from PyQt6.QtCore import Qt, QTimer, QDateTime, QTime, QUrl
-    from PyQt6.QtGui import QShortcut, QKeySequence, QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap, QPainterPath, QBrush, QPalette
+    from PyQt6.QtGui import QLinearGradient, QGradient, QShortcut, QKeySequence, QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap, QPainterPath, QBrush, QPalette
     from PyQt6.QtNetwork import QLocalServer, QLocalSocket
     from PyQt6.QtWidgets import (
         QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox,
@@ -5546,7 +5725,8 @@ if not HEADLESS:
             col = QVBoxLayout()
             col.setSpacing(6)
             col.addWidget(_btn("✏ Επεξεργασία", lambda: win.edit_sensor(did)))
-            col.addWidget(_btn("🔁 Αλλαγή WiFi", win.open_move))
+            self.wifi_btn = _btn("🔁 Αλλαγή WiFi", win.open_move)
+            col.addWidget(self.wifi_btn)
             more = QPushButton("⋯ Περισσότερα")
             m = QMenu(more)
             m.addAction("🌐 Σελίδα της συσκευής", lambda: win.open_sensor_page(did))
@@ -5569,11 +5749,27 @@ if not HEADLESS:
             col = "#5b6475" if not enabled else ("#2ecc71" if on else "#ff5c5c" if on is False else "#8b96ab")
             self.dot.setStyleSheet(f"font-size:24pt;color:{col}")
             self.name.setText(d.get("name") or d["id"])
-            self.sub.setText(f"{d['ip']}  ·  {d.get('type', '')}  ·  MAC {d.get('mac') or '—'}")
+            board = d.get("via") == "board"
+            self.wifi_btn.setVisible(not board)
+            self.sub.setText((f"🛰 μέσω πλακέτας  ·  {d['ip']}  ·  {d.get('type', '')}" if board
+                              else f"{d['ip']}  ·  {d.get('type', '')}  ·  MAC {d.get('mac') or '—'}"))
             ts = st.get("ts")
             last = datetime.fromtimestamp(ts).strftime("%d/%m %H:%M:%S") if ts else "—"
             self.pause_act.setText("▶ Συνέχιση καταγραφής" if not enabled else "⏸ Παύση καταγραφής")
-            if not enabled:
+            if board:
+                if on:
+                    txt = (f"<span style='color:#2ecc71'>● Online</span> <span style='color:#8b96ab'>· από την πλακέτα · "
+                           f"τελευταία μέτρηση {last}</span>")
+                elif on is False:
+                    txt = (f"<span style='color:#ff5c5c'>● Offline</span> — η πλακέτα δεν τον βρίσκει. "
+                           f"<span style='color:#8b96ab'>Τελευταία μέτρηση {last}</span>")
+                elif (getattr(self.win.engine, "board_state", {}) or {}).get("ok"):
+                    txt = (f"<span style='color:#8b96ab'>● Η πλακέτα δεν έχει νέα μέτρηση ακόμα</span> "
+                           f"<span style='color:#8b96ab'>· τελευταία {last}</span>")
+                else:
+                    txt = (f"<span style='color:#ffc04d'>● Η πλακέτα δεν απαντά</span> — ανοιχτό το Tailscale; "
+                           f"<span style='color:#8b96ab'>Τελευταία μέτρηση {last}</span>")
+            elif not enabled:
                 txt = "<span style='color:#8b96ab'>⏸ Σε παύση — δεν καταγράφεται</span>"
             elif on:
                 txt = f"<span style='color:#2ecc71'>● Online</span> <span style='color:#8b96ab'>· τελευταία μέτρηση {last}</span>"
@@ -5872,63 +6068,153 @@ if not HEADLESS:
             sa.setFixedHeight(175)
             sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             lay.addWidget(sa)
+            # ── controls: sensor · range (segmented) · measure now ──
             ctl = QHBoxLayout()
-            ctl.addWidget(QLabel("Συσκευή:"))
+            ctl.setSpacing(6)
             self.dev_combo = QComboBox()
-            self.dev_combo.setMinimumWidth(220)
+            self.dev_combo.setMinimumWidth(230)
             self.dev_combo.currentIndexChanged.connect(self._combo_changed)
             ctl.addWidget(self.dev_combo)
-            ctl.addWidget(QLabel("Διάστημα:"))
-            self.range_combo = QComboBox()
+            ctl.addSpacing(10)
+            self.range_combo = QComboBox()                 # kept (other code reads it); the buttons drive it
             for h, t in ((1, "1 ώρα"), (6, "6 ώρες"), (24, "24 ώρες"), (72, "3 ημέρες"), (168, "7 ημέρες"),
                          (720, "30 ημέρες"), (2160, "90 ημέρες"), (8784, "1 έτος")):
                 self.range_combo.addItem(t, h)
             self.range_combo.setCurrentIndex(2)
             self.range_combo.currentIndexChanged.connect(self.refresh_chart)
-            ctl.addWidget(self.range_combo)
+            self.range_combo.hide()
+            self.range_btns = []
+            seg = QFrame()
+            seg.setObjectName("seg")
+            sl = QHBoxLayout(seg)
+            sl.setContentsMargins(3, 3, 3, 3)
+            sl.setSpacing(2)
+            for i, t in enumerate(("1ώ", "6ώ", "24ώ", "3ημ", "7ημ", "30ημ", "90ημ", "1 έτος")):
+                rb = QPushButton(t)
+                rb.setCheckable(True)
+                rb.setObjectName("segbtn")
+                rb.setCursor(Qt.CursorShape.PointingHandCursor)
+                rb.clicked.connect(lambda _=False, i=i: self._set_range(i))
+                sl.addWidget(rb)
+                self.range_btns.append(rb)
+            ctl.addWidget(seg)
             ctl.addStretch()
-            self.stats_lbl = QLabel("")
-            self.stats_lbl.setStyleSheet("color:#8b96ab")
-            ctl.addWidget(self.stats_lbl)
+            self.stats_lbl = QLabel("")                    # kept for compatibility (hidden)
+            self.stats_lbl.hide()
             ctl.addWidget(_btn("⟳ Μέτρηση τώρα", self.engine.poll_now, True))
             lay.addLayout(ctl)
+            seg.setStyleSheet(tc("QFrame#seg{background:#11151c;border:1px solid #262d3b;border-radius:10px}"
+                                 "QPushButton#segbtn{border:none;background:transparent;padding:6px 12px;border-radius:8px;color:#c8d0e0}"
+                                 "QPushButton#segbtn:hover{background:#1e2533}"
+                                 "QPushButton#segbtn:checked{background:#2b6cff;color:#ffffff;font-weight:700}"))
+            self._set_range(2, refresh=False)
 
+            # ── stat tiles: now · min · average · max ──
+            tiles = QHBoxLayout()
+            tiles.setSpacing(10)
+            self.stat_tiles = {}
+            for key, title, col in (("t", "🌡 Θερμοκρασία", "#ff9f43"), ("h", "💧 Υγρασία", "#3fa7ff"),
+                                    ("dp", "Σημείο δρόσου", "#a78bfa"), ("out", "🌤 Έξω", "#2ecc71")):
+                f_ = QFrame()
+                f_.setObjectName("card")
+                fl = QVBoxLayout(f_)
+                fl.setContentsMargins(14, 8, 14, 8)
+                fl.setSpacing(0)
+                tl = QLabel(title)
+                tl.setStyleSheet("color:#8b96ab;font-size:9.5pt")
+                big = QLabel("—")
+                big.setStyleSheet(f"font-size:20pt;font-weight:800;color:{col}")
+                sub = QLabel("")
+                sub.setStyleSheet("color:#8b96ab;font-size:9pt")
+                for x in (tl, big, sub):
+                    fl.addWidget(x)
+                tiles.addWidget(f_, 1)
+                self.stat_tiles[key] = (big, sub)
+            lay.addLayout(tiles)
+
+            # ── charts ──
+            dark = not THEME["light"]
             pg.setConfigOptions(antialias=True, background=tc("#141821"), foreground=tc("#c8d0e0"))
             self.glw = pg.GraphicsLayoutWidget()
+            self.glw.ci.setSpacing(4)
+            self.glw.ci.setContentsMargins(6, 8, 10, 4)
             self.plot_t = self.glw.addPlot(row=0, col=0, axisItems={"bottom": pg.DateAxisItem()})
             self.plot_h = self.glw.addPlot(row=1, col=0, axisItems={"bottom": pg.DateAxisItem()})
             self.plot_h.setXLink(self.plot_t)
-            self.plot_t.setLabel("left", "Θερμοκρασία", units="°C")
-            self.plot_h.setLabel("left", "Υγρασία", units="%RH")
-            for p in (self.plot_t, self.plot_h):
-                p.showGrid(x=True, y=True, alpha=0.2)
-                p.addLegend(offset=(10, 5))
+            self.plot_t.setLabel("left", "°C")
+            self.plot_h.setLabel("left", "%RH")
+            self.plot_t.getAxis("bottom").setStyle(showValues=False)
+            axis_pen = pg.mkPen(tc("#2f3747"))
+            for p_ in (self.plot_t, self.plot_h):
+                p_.showGrid(x=True, y=True, alpha=0.12 if dark else 0.25)
+                for ax in ("left", "bottom"):
+                    p_.getAxis(ax).setPen(axis_pen)
+                    p_.getAxis(ax).setTextPen(pg.mkPen(tc("#8b96ab")))
+                p_.getAxis("left").setWidth(48)
+                p_.setMenuEnabled(False)
+                lg = p_.addLegend(offset=(10, 4), brush=pg.mkBrush(tc("#171c26") + "cc"), pen=pg.mkPen(tc("#262d3b")),
+                                  labelTextColor=tc("#c8d0e0"), labelTextSize="9pt")
+                lg.setColumnCount(3)
+
+            def grad(r, g, b, a=110):
+                gr = QLinearGradient(0, 0, 0, 1)
+                gr.setCoordinateMode(QGradient.CoordinateMode.ObjectMode)
+                gr.setColorAt(0.0, QColor(r, g, b, a))
+                gr.setColorAt(1.0, QColor(r, g, b, 0))
+                return QBrush(gr)
             lb = labels(self.engine.cfg)
-            self.cur_t = self.plot_t.plot(pen=pg.mkPen("#ff9f43", width=2), name=f"Θερμοκρασία · {lb['inside']}", connect="finite")
-            self.cur_dp = self.plot_t.plot(pen=pg.mkPen("#a78bfa", width=1, style=Qt.PenStyle.DashLine),
+            self.cur_t = self.plot_t.plot(pen=pg.mkPen("#ff9f43", width=2.6), name=f"Θερμοκρασία · {lb['inside']}",
+                                          connect="finite", fillLevel=None, brush=grad(255, 159, 67, 70))
+            self.cur_dp = self.plot_t.plot(pen=pg.mkPen("#a78bfa", width=1.4, style=Qt.PenStyle.DashLine),
                                            name="Σημείο δρόσου", connect="finite")
-            self.cur_h = self.plot_h.plot(pen=pg.mkPen("#3fa7ff", width=2), name=f"Υγρασία · {lb['inside']}", connect="finite",
-                                          fillLevel=0, brush=QBrush(QColor(63, 167, 255, 40)))
+            self.cur_h = self.plot_h.plot(pen=pg.mkPen("#3fa7ff", width=2.6), name=f"Υγρασία · {lb['inside']}", connect="finite",
+                                          fillLevel=0, brush=grad(63, 167, 255, 110))
             self.cur_out_t = self.plot_t.plot(pen=pg.mkPen("#2ecc71", width=1.6, style=Qt.PenStyle.DashLine),
                                               name=f"{lb['outside']} (Open-Meteo)", connect="finite")
             self.cur_out_h = self.plot_h.plot(pen=pg.mkPen("#1abc9c", width=1.6, style=Qt.PenStyle.DashLine),
                                               name=f"{lb['outside']} (Open-Meteo)", connect="finite")
-            self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#00000040" if THEME["light"] else "#ffffff55"))
-            self.hover_lbl = pg.TextItem(anchor=(0, 0), color="#e6ebf5", fill=QColor(23, 28, 38, 230))
+            vpen = pg.mkPen("#00000055" if THEME["light"] else "#ffffff66", width=1, style=Qt.PenStyle.DashLine)
+            self.vline = pg.InfiniteLine(angle=90, pen=vpen)
+            self.vline_h = pg.InfiniteLine(angle=90, pen=vpen)
+            self.dot_t = pg.ScatterPlotItem(size=11, brush=pg.mkBrush("#ff9f43"), pen=pg.mkPen(tc("#141821"), width=2))
+            self.dot_h = pg.ScatterPlotItem(size=11, brush=pg.mkBrush("#3fa7ff"), pen=pg.mkPen(tc("#141821"), width=2))
+            self.hover_lbl = pg.TextItem(anchor=(0, 0), fill=QColor(*((255, 255, 255, 240) if THEME["light"] else (23, 28, 38, 235))),
+                                         border=pg.mkPen(tc("#2f3747")))
             self.plot_t.addItem(self.vline, ignoreBounds=True)
+            self.plot_h.addItem(self.vline_h, ignoreBounds=True)
+            self.plot_t.addItem(self.dot_t, ignoreBounds=True)
+            self.plot_h.addItem(self.dot_h, ignoreBounds=True)
             self.plot_t.addItem(self.hover_lbl, ignoreBounds=True)
-            self.hover_lbl.hide()
+            for it in (self.hover_lbl, self.vline, self.vline_h, self.dot_t, self.dot_h):
+                it.hide()
+            self.glw.ci.layout.setRowStretchFactor(0, 3)
+            self.glw.ci.layout.setRowStretchFactor(1, 2)
             self._chart_data = None
             self.glw.scene().sigMouseMoved.connect(self._mouse_moved)
-            lay.addWidget(self.glw, 1)
+            chart_card = QFrame()
+            chart_card.setObjectName("card")
+            cl = QVBoxLayout(chart_card)
+            cl.setContentsMargins(6, 6, 6, 6)
+            cl.addWidget(self.glw)
+            lay.addWidget(chart_card, 1)
             return w
 
+        def _set_range(self, i, refresh=True):
+            for j, b_ in enumerate(self.range_btns):
+                b_.setChecked(j == i)
+            if self.range_combo.currentIndex() != i:
+                self.range_combo.setCurrentIndex(i)        # → refresh_chart
+            elif refresh:
+                self.refresh_chart()
+
         def _mouse_moved(self, pos):
+            items = (self.hover_lbl, self.vline, self.vline_h, self.dot_t, self.dot_h)
             if self._chart_data is None or not len(self._chart_data[0]):
                 return
             vb = self.plot_t.vb
             if not self.plot_t.sceneBoundingRect().contains(pos) and not self.plot_h.sceneBoundingRect().contains(pos):
-                self.hover_lbl.hide()
+                for it in items:
+                    it.hide()
                 return
             x = vb.mapSceneToView(pos).x()
             xs, ts, hs, dps = self._chart_data
@@ -5936,12 +6222,22 @@ if not HEADLESS:
             if i > 0 and abs(xs[i - 1] - x) < abs(xs[i] - x):
                 i -= 1
             self.vline.setPos(xs[i])
+            self.vline_h.setPos(xs[i])
+            self.dot_t.setData([xs[i]], [ts[i]] if np.isfinite(ts[i]) else [np.nan])
+            self.dot_h.setData([xs[i]], [hs[i]] if np.isfinite(hs[i]) else [np.nan])
             f = lambda v: "—" if np.isnan(v) else f"{v:.1f}"
-            self.hover_lbl.setText(f"{datetime.fromtimestamp(xs[i]):%d/%m %H:%M}\n🌡 {f(ts[i])} °C\n💧 {f(hs[i])} %\n"
-                                   f"Δρόσος {f(dps[i])} °C")
-            yr = vb.viewRange()[1]
+            fg = tc("#e6ebf5")
+            self.hover_lbl.setHtml(
+                f"<div style='color:{fg};font-size:9.5pt;padding:2px'><b>{datetime.fromtimestamp(xs[i]):%a %d/%m · %H:%M}</b><br>"
+                f"<span style='color:#ff9f43'>● {f(ts[i])} °C</span>&nbsp;&nbsp;"
+                f"<span style='color:#3fa7ff'>● {f(hs[i])} %</span><br>"
+                f"<span style='color:#a78bfa'>δρόσος {f(dps[i])} °C</span></div>")
+            xr, yr = vb.viewRange()
+            left = xs[i] > xr[0] + (xr[1] - xr[0]) * 0.65            # keep the box inside the chart
+            self.hover_lbl.setAnchor((1, 0) if left else (0, 0))
             self.hover_lbl.setPos(xs[i], yr[1])
-            self.hover_lbl.show()
+            for it in items:
+                it.show()
 
         def _combo_changed(self):
             did = self.dev_combo.currentData()
@@ -6018,11 +6314,44 @@ if not HEADLESS:
             self.plot_t.setXRange(now - hours * 3600, now, padding=0.01)
             self.plot_t.enableAutoRange(axis="y")
             self.plot_h.enableAutoRange(axis="y")
+            # temperature: soft gradient down to the lowest value of the range
             if len(xs) and np.isfinite(ts).any():
-                self.stats_lbl.setText(f"Θερμ. {np.nanmin(ts):.1f}…{np.nanmax(ts):.1f} °C (μ.ο. {np.nanmean(ts):.1f})  ·  "
-                                       f"Υγρ. {np.nanmin(hs):.1f}…{np.nanmax(hs):.1f} % (μ.ο. {np.nanmean(hs):.1f})")
+                lo = float(np.nanmin(np.concatenate([ts, dps[np.isfinite(dps)]])))
+                hi = float(np.nanmax(ts))
+                self.cur_t.setFillLevel(lo - 1)
+                sp = max(1.0, hi - lo)                    # room at the top for the legend
+                self.plot_t.setYRange(lo - sp * 0.08, hi + sp * 0.38, padding=0)
+                hlo, hhi = float(np.nanmin(hs)), float(np.nanmax(hs))
+                hsp = max(2.0, hhi - hlo)
+                self.plot_h.setYRange(max(0, hlo - hsp * 0.6), min(105, hhi + hsp * 0.9), padding=0)
+                self.cur_h.setFillLevel(max(0, hlo - hsp * 0.6))
+            with self.engine.lock:
+                live = dict(self.engine.live.get(did, {}))
+            fmt = lambda v, d=1: "—" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:.{d}f}"
+            if len(xs) and np.isfinite(ts).any():
+                rng = {1: "1 ώρας", 6: "6 ωρών", 24: "24ώρου", 72: "3 ημερών", 168: "εβδομάδας", 720: "μήνα",
+                       2160: "3 μηνών", 8784: "έτους"}.get(hours, "")
+                for key, arr, unit, now_v in (("t", ts, " °C", live.get("t")), ("h", hs, " %", live.get("h")),
+                                              ("dp", dps, " °C", live.get("dp"))):
+                    big, sub = self.stat_tiles[key]
+                    last = now_v if now_v is not None else (arr[np.isfinite(arr)][-1] if np.isfinite(arr).any() else None)
+                    big.setText(fmt(last) + unit)
+                    if np.isfinite(arr).any():
+                        sub.setText(f"↓ {np.nanmin(arr):.1f}   ⌀ {np.nanmean(arr):.1f}   ↑ {np.nanmax(arr):.1f}   · {rng}")
+                    else:
+                        sub.setText("")
             else:
-                self.stats_lbl.setText("Δεν υπάρχουν μετρήσεις για το διάστημα")
+                for key in ("t", "h", "dp"):
+                    self.stat_tiles[key][0].setText("—")
+                    self.stat_tiles[key][1].setText("Δεν υπάρχουν μετρήσεις για το διάστημα")
+            ws = self.engine.wx_snapshot() if hasattr(self.engine, "wx_snapshot") else {}
+            big, sub = self.stat_tiles["out"]
+            if ws and ws.get("temp") is not None:
+                big.setText(f"{fmt(ws.get('temp'))} °C")
+                sub.setText(f"💧 {fmt(ws.get('hum'), 0)} %   " + (ws.get("text") or ws.get("status") or ""))
+            else:
+                big.setText("—")
+                sub.setText("Open-Meteo (Καιρός → πόλη)")
 
         # ── Καιρός (Open-Meteo) ──
         def _tab_weather(self):
@@ -6267,6 +6596,7 @@ if not HEADLESS:
                 b_.setStyleSheet("font-size:11pt")
                 bar.addWidget(b_, 1)
             lay.addLayout(bar)
+            lay.addWidget(self._board_card())
             self.scan_bar = QProgressBar()
             self.scan_bar.setMaximumHeight(8)
             self.scan_bar.setTextVisible(False)
@@ -6290,6 +6620,113 @@ if not HEADLESS:
             self._sensor_ids = None
             self._nets_cache = (0, [])
             return w
+
+        def _board_card(self):
+            """🛰 Τα δεδομένα των αισθητήρων από την πλακέτα — από παντού, μέσω Tailscale."""
+            card = QFrame()
+            card.setObjectName("card")
+            v = QVBoxLayout(card)
+            v.setContentsMargins(16, 12, 16, 12)
+            v.setSpacing(6)
+            top = QHBoxLayout()
+            t = QLabel("<b style='font-size:12pt'>🛰 Αισθητήρες από την πλακέτα</b> "
+                       "<span style='color:#8b96ab'>— από παντού μέσω Tailscale: ζωντανές τιμές + ιστορικό στα γραφήματα</span>")
+            t.setWordWrap(True)
+            top.addWidget(t, 1)
+            self.board_toggle = QPushButton()
+            self.board_toggle.setMinimumHeight(38)
+            self.board_toggle.clicked.connect(self._board_toggle)
+            top.addWidget(self.board_toggle)
+            v.addLayout(top)
+            row = QHBoxLayout()
+            b = self.engine.board_cfg()
+            self.board_addr = QComboBox()
+            self.board_addr.setEditable(True)
+            self.board_addr.setMinimumWidth(320)
+            addrs = []
+            try:
+                rc = json.load(open(os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~/.config"),
+                                                 "AirSense Remote", "config.json"), encoding="utf-8"))
+                wp = int(rc.get("web_port") or 8765)
+                for k in ("magicdns", "tailscale", "lan", "mdns"):
+                    if rc.get(k):
+                        addrs.append(f"http://{rc[k]}:{wp}")
+                pin_guess = str(rc.get("pin") or "")
+            except Exception:
+                pin_guess = ""
+            if b.get("url"):
+                addrs.insert(0, b["url"])
+            self.board_addr.addItems(list(dict.fromkeys(addrs)) or ["http://airsense.local:8765"])
+            self.board_pin = QLineEdit(dec_secret(b.get("pin", "")) or pin_guess)
+            self.board_pin.setEchoMode(QLineEdit.EchoMode.Password)
+            self.board_pin.setPlaceholderText("PIN")
+            self.board_pin.setMaximumWidth(110)
+            row.addWidget(QLabel("Πλακέτα:"))
+            row.addWidget(self.board_addr, 1)
+            row.addWidget(self.board_pin)
+            row.addWidget(_btn("🔌 Δοκιμή", self._board_test))
+            row.addWidget(_btn("⟳ Τώρα", self._board_sync_now))
+            v.addLayout(row)
+            self.board_msg = QLabel()
+            self.board_msg.setWordWrap(True)
+            self.board_msg.setTextFormat(Qt.TextFormat.RichText)
+            v.addWidget(self.board_msg)
+            self._board_ui()
+            return card
+
+        def _board_ui(self):
+            b = self.engine.board_cfg()
+            on = b.get("enabled")
+            self.board_toggle.setText("⏸  Απενεργοποίηση" if on else "▶  Σύνδεση με την πλακέτα")
+            self.board_toggle.setObjectName("" if on else "pri")
+            self.board_toggle.style().unpolish(self.board_toggle)
+            self.board_toggle.style().polish(self.board_toggle)
+            st = getattr(self.engine, "board_state", {}) or {}
+            if not on:
+                self.board_msg.setText("<span style='color:#8b96ab'>Ανενεργό — ο υπολογιστής διαβάζει μόνος του τους αισθητήρες "
+                                       "που είναι στο ίδιο WiFi.</span>")
+            elif not st:
+                self.board_msg.setText("⏳ Σύνδεση…")
+            elif st.get("ok"):
+                ago = int(time.time() - st.get("ts", time.time()))
+                self.board_msg.setText(f"<span style='color:#2ecc71'>{st['msg']}</span> "
+                                       f"<span style='color:#8b96ab'>· AirSense v{st.get('version', '?')} · πριν {ago}″ · κάθε 1′</span>")
+            else:
+                self.board_msg.setText(f"<span style='color:#ff5c5c'>✖ Η πλακέτα: {st.get('msg', '')}</span>")
+
+        def _board_test(self):
+            url, pin = self.board_addr.currentText().strip(), self.board_pin.text().strip()
+            self.board_msg.setText("⏳ Δοκιμή…")
+            Bg(self, lambda: self.engine.board_test(url, pin),
+               lambda res, err: self.board_msg.setText(
+                   (f"<span style='color:{'#2ecc71' if res[0] else '#ff5c5c'}'>{res[1]}</span>") if res else f"✖ {err}"))
+
+        def _board_toggle(self):
+            b = self.engine.board_cfg()
+            if b.get("enabled"):
+                self.engine.board_set(False)
+                self._board_ui()
+                return
+            url, pin = self.board_addr.currentText().strip(), self.board_pin.text().strip()
+            self.board_msg.setText("⏳ Σύνδεση με την πλακέτα…")
+
+            def done(res, err):
+                if not res or not res[0]:
+                    self.board_msg.setText(f"<span style='color:#ff5c5c'>{res[1] if res else err}</span>")
+                    return
+                self.engine.board_set(True, url, pin)
+                self._board_sync_now()
+            Bg(self, lambda: self.engine.board_test(url, pin), done)
+
+        def _board_sync_now(self):
+            self.board_msg.setText("⏳ Συγχρονισμός… (την πρώτη φορά κατεβαίνουν έως 30 ημέρες)")
+
+            def done(res, err):
+                self._board_ui()
+                self._sensor_ids = None
+                self._card_ids = None
+                self.refresh_chart()
+            Bg(self, lambda: self.engine.board_sync(force=True), done)
 
         def _local_nets(self):
             if time.time() - self._nets_cache[0] > 30:
@@ -6322,6 +6759,8 @@ if not HEADLESS:
                 with self.engine.lock:
                     st = dict(self.engine.live.get(d["id"], {}))
                 self.sensor_cards[d["id"]].update_data(d, st, nets)
+            if hasattr(self, "board_msg"):
+                self._board_ui()
 
         def _update_scan(self):
             sc = self.engine.scan
