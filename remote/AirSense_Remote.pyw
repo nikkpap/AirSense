@@ -14,7 +14,7 @@ Double-click: installs what it needs (PyQt6, paramiko, qrcode) by itself.
 Nikolaos K. Paridis (aka nikkpap) · ALU DEV TEAM
 """
 APP_NAME = "AirSense Remote"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 
 import os
 import sys
@@ -1984,7 +1984,17 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
-    app.setStyleSheet(QSS)
+    # Sun Valley / Windows 11 colours (the same as AirSense's dark theme)
+    sv = {"#0f131a": "#1c1c1c", "#11151c": "#202020", "#141821": "#2b2b2b", "#171c26": "#2b2b2b", "#141821": "#2b2b2b",
+          "#1b2130": "#323232", "#1e2533": "#373737", "#262d3b": "#3a3a3a", "#273042": "#404040", "#2f3747": "#4a4a4a",
+          "#6b7588": "#8a8a8a", "#8b96ab": "#a6a6a6", "#c8d0e0": "#dedede", "#e6ebf5": "#ffffff", "#2b6cff": "#0078d4",
+          "#3f7bff": "#1a86d9", "#2b4a8a": "#2a5f8f", "#3fa7ff": "#4cc2ff", "#5aa9ff": "#60cdff", "#141821": "#2b2b2b"}
+    hexre = re.compile(r"#[0-9a-fA-F]{6}\b")
+    conv = lambda css: hexre.sub(lambda m: sv.get(m.group(0).lower(), m.group(0)), css) if isinstance(css, str) else css
+    _orig = QWidget.setStyleSheet
+    QWidget.setStyleSheet = lambda self, css: _orig(self, conv(css))
+    globals()["tcol"] = lambda h: QColor(conv(h))
+    app.setStyleSheet(conv(QSS))
     pm = QPixmap(64, 64)
     pm.fill(QColor(0, 0, 0, 0))
     p = QPainter(pm)

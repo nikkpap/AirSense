@@ -15,7 +15,7 @@ Developer : Nikolaos K. Paridis (aka nikkpap) — ALU DEV TEAM
 APP_NAME = "AirSense"
 OLD_APP_NAMES = ("ALU HygroLink", "ALU AirSense")   # παλιά ονόματα (μεταφορά δεδομένων/ρυθμίσεων)
 OLD_APP_NAME = OLD_APP_NAMES[0]
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.8.1"
 AUTHOR = "Nikolaos K. Paridis (aka nikkpap)"
 TEAM = "ALU DEV TEAM"
 
@@ -4021,32 +4021,40 @@ if not HEADLESS:
     )
 
     QSS = """
-    QWidget{background:#11151c;color:#e6ebf5;font-family:'Segoe UI',sans-serif;font-size:10pt}
-    QTabWidget::pane{border:1px solid #262d3b;border-radius:8px;top:-1px}
-    QTabBar::tab{background:#171c26;padding:8px 14px;border:1px solid #262d3b;border-bottom:none;border-top-left-radius:8px;border-top-right-radius:8px;margin-right:2px}
-    QTabBar::tab:selected{background:#2b6cff}
-    QPushButton{background:#1e2533;border:1px solid #2f3747;border-radius:8px;padding:7px 14px}
-    QPushButton:hover{background:#273042}QPushButton:disabled{color:#5b6475}
-    QPushButton#pri{background:#2b6cff;border-color:#2b6cff;font-weight:600}
-    QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QDateTimeEdit,QTimeEdit,QPlainTextEdit,QTextBrowser,QTableWidget{background:#171c26;border:1px solid #2f3747;border-radius:6px;padding:4px}
+    QWidget{background:#11151c;color:#e6ebf5;font-family:'Segoe UI Variable Text','Segoe UI',sans-serif;font-size:10pt}
+    QTabWidget::pane{border:1px solid #262d3b;border-radius:8px;top:-1px;background:#11151c}
+    QTabBar::tab{background:transparent;padding:8px 14px;border:none;border-bottom:3px solid transparent;margin-right:2px;color:#c8d0e0;border-radius:5px}
+    QTabBar::tab:hover{background:#1e2533}
+    QTabBar::tab:selected{background:#1e2533;color:#e6ebf5;font-weight:600;border-bottom:3px solid #2b6cff;border-bottom-left-radius:0;border-bottom-right-radius:0}
+    QPushButton{background:#1e2533;border:1px solid #2f3747;border-bottom-color:#262d3b;border-radius:5px;padding:7px 14px}
+    QPushButton:hover{background:#273042}QPushButton:pressed{background:#1b2130;color:#c8d0e0}QPushButton:disabled{color:#5b6475}
+    QPushButton#pri{background:#2b6cff;border:1px solid #3f7bff;border-bottom-color:#1f55cc;font-weight:600}
+    QPushButton#pri:hover{background:#3f7bff}QPushButton#pri:pressed{background:#1f55cc}
+    QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox,QDateTimeEdit,QTimeEdit,QPlainTextEdit,QTextBrowser,QTableWidget{background:#1e2533;border:1px solid #262d3b;border-bottom:1px solid #5b6475;border-radius:4px;padding:5px}
+    QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus,QComboBox:focus,QPlainTextEdit:focus{border-bottom:2px solid #2b6cff;background:#171c26}
     QTableWidget{gridline-color:#262d3b;selection-background-color:#2b6cff55}
     QHeaderView::section{background:#1e2533;padding:6px;border:none;font-weight:600}
-    QGroupBox{border:1px solid #262d3b;border-radius:10px;margin-top:14px;padding:10px}
+    QGroupBox{border:1px solid #262d3b;border-radius:8px;margin-top:14px;padding:10px;background:#171c26}
     QGroupBox::title{subcontrol-origin:margin;left:10px;padding:0 4px;color:#8b96ab}
-    QFrame#card{background:#171c26;border:1px solid #262d3b;border-radius:14px}
+    QFrame#card{background:#171c26;border:1px solid #262d3b;border-radius:8px}
     QFrame#card QLabel{background:transparent}
-    QProgressBar{border:1px solid #2f3747;border-radius:6px;text-align:center;background:#171c26;height:18px}
-    QProgressBar::chunk{background:#2b6cff;border-radius:6px}
+    QProgressBar{border:none;border-radius:2px;text-align:center;background:#2f3747;height:6px;color:transparent}
+    QProgressBar::chunk{background:#2b6cff;border-radius:2px}
     QScrollArea{border:none}
     QCheckBox::indicator{width:18px;height:18px;border:2px solid #5b6475;border-radius:4px;background:#171c26}
     QCheckBox::indicator:checked{background:#2b6cff;border-color:#2b6cff;image:url(@CHECK@)}
     QCheckBox::indicator:hover{border-color:#2b6cff}
-    QPushButton#tile{font-size:13pt;min-height:86px;border-radius:14px;background:#1b2130}
+    QPushButton#tile{font-size:13pt;min-height:86px;border-radius:8px;background:#1b2130}
     QPushButton#tile:hover{background:#2b6cff}
     QMenu{background:#171c26;border:1px solid #2f3747}QMenu::item:selected{background:#2b6cff}
-    QPushButton#pri,QTabBar::tab:selected,QMenu::item:selected{color:#ffffff}
+    QPushButton#pri,QMenu::item:selected{color:#ffffff}
     QPushButton#tile:hover{color:#ffffff}
-    QToolTip{background:#171c26;color:#e6ebf5;border:1px solid #2f3747;padding:4px}
+    QToolTip{background:#171c26;color:#e6ebf5;border:1px solid #2f3747;padding:4px;border-radius:4px}
+    QMenu{border-radius:8px;padding:4px}QMenu::item{padding:6px 18px;border-radius:4px}
+    QScrollBar:vertical{background:transparent;width:10px;margin:2px}QScrollBar::handle:vertical{background:#5b6475;border-radius:4px;min-height:30px}
+    QScrollBar:horizontal{background:transparent;height:10px;margin:2px}QScrollBar::handle:horizontal{background:#5b6475;border-radius:4px;min-width:30px}
+    QScrollBar::add-line,QScrollBar::sub-line{width:0;height:0}QScrollBar::add-page,QScrollBar::sub-page{background:transparent}
+    QComboBox::drop-down{border:none;width:22px}
     """
 
     def _check_svg():
@@ -4081,13 +4089,32 @@ if not HEADLESS:
         "#1f3b26": "#dff3e6", "#5be38a": "#1e8a4a", "#3b2a1a": "#fdebd3", "#ffb84d": "#a35f00",
         "#1d3a2a": "#dff3e6", "#3a1d22": "#fde3e3",
     }
+    # Sun Valley / Windows 11 look: neutral greys + Windows blue (σκούρο), λευκό / #f3f3f3 + #005fb8 (ανοιχτό)
+    _SV_DARK = {
+        "#0f131a": "#1c1c1c", "#11151c": "#202020", "#141821": "#2b2b2b", "#151a24": "#2b2b2b", "#171c26": "#2b2b2b",
+        "#1b2130": "#323232", "#1e2533": "#373737", "#222938": "#333333", "#222a38": "#333333", "#232a38": "#333333",
+        "#262d3b": "#3a3a3a", "#273042": "#404040", "#2a3242": "#3d3d3d", "#2f3747": "#4a4a4a", "#5b6475": "#7a7a7a",
+        "#6b7588": "#8a8a8a", "#8b96ab": "#a6a6a6", "#c8d0e0": "#dedede", "#dbe3f0": "#ededed", "#e6ebf5": "#ffffff",
+        "#2b6cff": "#0078d4", "#3f7bff": "#1a86d9", "#1f55cc": "#005a9e", "#3fa7ff": "#4cc2ff", "#5aa9ff": "#60cdff",
+        "#9fc0ff": "#99d9ff",
+    }
+    _SV_LIGHT = {
+        "#0f131a": "#f3f3f3", "#11151c": "#f3f3f3", "#141821": "#ffffff", "#151a24": "#ffffff", "#171c26": "#ffffff",
+        "#1b2130": "#f5f5f5", "#1e2533": "#fbfbfb", "#222938": "#f0f0f0", "#222a38": "#f0f0f0", "#232a38": "#f0f0f0",
+        "#262d3b": "#e5e5e5", "#273042": "#f0f0f0", "#2a3242": "#ececec", "#2f3747": "#d1d1d1", "#5b6475": "#8a8a8a",
+        "#6b7588": "#9a9a9a", "#8b96ab": "#5f5f5f", "#c8d0e0": "#3b3b3b", "#dbe3f0": "#2a2a2a", "#e6ebf5": "#1b1b1b",
+        "#2b6cff": "#005fb8", "#3f7bff": "#1a6fc4", "#1f55cc": "#004c94", "#3fa7ff": "#0067c0", "#5aa9ff": "#0067c0",
+        "#9fc0ff": "#005fb8",
+    }
     _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}\b")
 
     def tc(text):
-        """Μετατρέπει τα χρώματα του σκούρου θέματος στο ανοιχτό (όταν είναι ενεργό)."""
-        if not THEME["light"] or not isinstance(text, str) or "#" not in text:
+        """Χρώματα θέματος: σκούρο / ανοιχτό σε στυλ Sun Valley (Windows 11)."""
+        if not isinstance(text, str) or "#" not in text:
             return text
-        return _HEX_RE.sub(lambda m: _LIGHT_MAP.get(m.group(0).lower(), m.group(0)), text)
+        if THEME["light"]:
+            return _HEX_RE.sub(lambda m: _SV_LIGHT.get(m.group(0).lower()) or _LIGHT_MAP.get(m.group(0).lower(), m.group(0)), text)
+        return _HEX_RE.sub(lambda m: _SV_DARK.get(m.group(0).lower(), m.group(0)), text)
 
     def tcol(hexcol):
         return QColor(tc(hexcol))
@@ -4128,7 +4155,7 @@ if not HEADLESS:
                           (QPalette.ColorRole.ButtonText, "txt"), (QPalette.ColorRole.ToolTipBase, "base"),
                           (QPalette.ColorRole.ToolTipText, "txt"), (QPalette.ColorRole.PlaceholderText, "mut")):
             pal.setColor(role, tcol(base[key]))
-        pal.setColor(QPalette.ColorRole.Highlight, QColor("#2b6cff"))
+        pal.setColor(QPalette.ColorRole.Highlight, tcol("#2b6cff"))
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
         pal.setColor(QPalette.ColorRole.Link, tcol("#3fa7ff"))
         app.setPalette(pal)
@@ -8465,7 +8492,7 @@ Double-click: installs what it needs (PyQt6, paramiko, qrcode) by itself.
 Nikolaos K. Paridis (aka nikkpap) · ALU DEV TEAM
 """
 APP_NAME = "AirSense Remote"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.7.1"
 
 import os
 import sys
@@ -10435,7 +10462,17 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
-    app.setStyleSheet(QSS)
+    # Sun Valley / Windows 11 colours (the same as AirSense's dark theme)
+    sv = {"#0f131a": "#1c1c1c", "#11151c": "#202020", "#141821": "#2b2b2b", "#171c26": "#2b2b2b", "#141821": "#2b2b2b",
+          "#1b2130": "#323232", "#1e2533": "#373737", "#262d3b": "#3a3a3a", "#273042": "#404040", "#2f3747": "#4a4a4a",
+          "#6b7588": "#8a8a8a", "#8b96ab": "#a6a6a6", "#c8d0e0": "#dedede", "#e6ebf5": "#ffffff", "#2b6cff": "#0078d4",
+          "#3f7bff": "#1a86d9", "#2b4a8a": "#2a5f8f", "#3fa7ff": "#4cc2ff", "#5aa9ff": "#60cdff", "#141821": "#2b2b2b"}
+    hexre = re.compile(r"#[0-9a-fA-F]{6}\b")
+    conv = lambda css: hexre.sub(lambda m: sv.get(m.group(0).lower(), m.group(0)), css) if isinstance(css, str) else css
+    _orig = QWidget.setStyleSheet
+    QWidget.setStyleSheet = lambda self, css: _orig(self, conv(css))
+    globals()["tcol"] = lambda h: QColor(conv(h))
+    app.setStyleSheet(conv(QSS))
     pm = QPixmap(64, 64)
     pm.fill(QColor(0, 0, 0, 0))
     p = QPainter(pm)
